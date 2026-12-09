@@ -2,8 +2,51 @@ const nodemailer = require('nodemailer');
 const env = require('../config/env');
 
 /**
- * Custom Nodemailer transport that sends through Resend's HTTPS API (port 443).
- * Railway's Hobby plan blocks SMTP (25/465/587), so smtp.resend.com would time out.
+ * Custom Nodemailer transport that sends through Brevo's HTTPS API (port 443).
+ * Railway's Hobby plan blocks SMTP (25/465/587), so we use HTTPS instead.
+ */
+const brevoTransport = (apiKey) => ({
+  name: 'brevo-https',
+  version: '1.0.0',
+  send(mail, callback) {
+    const { from, to, subject, text, html } = mail.data;
+
+    // "ApiCenar <email@dominio.com>"  ->  { name, email }
+    const match = String(from).match(/^(?:"?([^"<]*)"?\s*)?<?([^<>]+)>?$/);
+    const sender = {
+      name: ((match && match[1]) || 'ApiCenar').trim(),
+      email: (match && match[2]).trim(),
+    };
+
+    fetch('https://api.brevo.com/v3/smtp/email', {
+      method: 'POST',
+      headers: {
+        'api-key': apiKey,
+        'content-type': 'application/json',
+        accept: 'application/json',
+      },
+      body: JSON.stringify({
+        sender,
+        to: [].concat(to).map((email) => ({ email })),
+        subject,
+        htmlContent: html,
+        textContent: text,
+      }),
+      signal: AbortSignal.timeout(15000),
+    })
+      .then(async (response) => {
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(`Brevo responded ${response.status}: ${data.message || JSON.stringify(data)}`);
+        }
+        callback(null, { messageId: data.messageId, accepted: [].concat(to) });
+      })
+      .catch((err) => callback(err));
+  },
+});
+
+/**
+ * Custom Nodemailer transport that sends through Resend's HTTPS API (fallback).
  */
 const resendTransport = (apiKey) => ({
   name: 'resend-https',
@@ -28,11 +71,15 @@ const resendTransport = (apiKey) => ({
   },
 });
 
-// Without RESEND_API_KEY the emails are printed in the console (local development)
-const useConsole = !env.mail.resendApiKey;
-const transporter = useConsole
-  ? nodemailer.createTransport({ jsonTransport: true })
-  : nodemailer.createTransport(resendTransport(env.mail.resendApiKey));
+// Priority: Brevo -> Resend -> console (local development, nothing configured)
+const brevoApiKey = process.env.BREVO_API_KEY;
+const resendApiKey = env.mail && env.mail.resendApiKey;
+const useConsole = !brevoApiKey && !resendApiKey;
+
+let transporter;
+if (brevoApiKey) transporter = nodemailer.createTransport(brevoTransport(brevoApiKey));
+else if (resendApiKey) transporter = nodemailer.createTransport(resendTransport(resendApiKey));
+else transporter = nodemailer.createTransport({ jsonTransport: true });
 
 const sendMail = async ({ to, subject, text, html }) => {
   try {
@@ -42,6 +89,7 @@ const sendMail = async ({ to, subject, text, html }) => {
   } catch (err) {
     // Email problems must not break the main flow (registration, forgot-password...)
     console.error(`[mail] Could not send "${subject}" to ${to}:`, err.message);
+    console.log(`[mail:not-sent] To: ${to}\n[mail:not-sent] ${text}`);
   }
 };
 
